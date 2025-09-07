@@ -1,0 +1,292 @@
+// ==UserScript==
+// @name         NetEscola H5P - Auto Answer (iframe-aware) + Eruda
+// @namespace    http://tampermonkey.net/
+// @version      1.4
+// @description  Seleciona a alternativa correta dentro do iframe H5P, clica verificar e avança (NetEscola) — eruda logs ativados
+// @match        *://*/*
+// @grant        none
+// @run-at       document-end
+// ==/UserScript==
+
+(function () {
+  'use strict';
+//
+//
+//
+// Script feito por @levisantn
+//
+//
+//
+  // --- Eruda (console visual) ---
+  (function injectEruda() {
+    try {
+      const s = document.createElement('script');
+      s.src = 'https://cdn.jsdelivr.net/npm/eruda';
+      s.onload = () => {
+        try { eruda.init(); console.log('🟢 Eruda iniciado'); } catch(e){ console.log('eruda load ok'); }
+      };
+      document.documentElement.appendChild(s);
+    } catch (e) { console.warn('Falha ao injetar eruda', e); }
+  })();
+
+  // --- utils ---
+  const clean = (s) => String(s || '')
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+
+  const tryParse = (v) => { try { return typeof v === 'string' ? JSON.parse(v) : v; } catch { return null; } };
+
+  const xpathFirst = (doc, xp) => {
+    try {
+      return doc.evaluate(xp, doc, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+    } catch (e) { return null; }
+  };
+
+  // --- Extrai respostas corretas de um contexto window (top ou iframe.contentWindow) ---
+  function extractCorrectAnswersFromWindow(win) {
+    const rows = [];
+    try {
+      const HI = win?.H5PIntegration;
+      if (HI?.contents) {
+        Object.values(HI.contents).forEach((val) => {
+          const lib = String(val.library || '').split(' ')[0];
+          const isMC = lib === 'H5P.MultiChoice' || val.content?.mainLibrary === 'H5P.MultiChoice';
+          if (!isMC) return;
+          const params = tryParse(val.jsonContent) || val.content || tryParse(val.params) || val;
+          const p = (params && params.params) ? params.params : params;
+          const answers = Array.isArray(p?.answers) ? p.answers : [];
+          answers.forEach((a, idx) => {
+            const correct = !!(a?.correct === true || a?.isCorrect === true || a?.correctAnswer === true);
+            rows.push({
+              index: idx,
+              text: clean(a?.text || a?.label || a?.content || ''),
+              correct,
+            });
+          });
+        });
+      }
+    } catch (e) { /* ignore */ }
+
+    try {
+      if (Array.isArray(win?.H5P?.instances)) {
+        win.H5P.instances.forEach((inst) => {
+          const lib = inst.libraryInfo?.machineName || inst.library?.machineName || inst?.constructor?.name;
+          if (lib !== 'H5P.MultiChoice') return;
+          const params = inst.options || inst.params || inst.contentData?.params || {};
+          const p = (params && params.params) ? params.params : params;
+          const answers = Array.isArray(p?.answers) ? p.answers : [];
+          answers.forEach((a, idx) => {
+            const correct = !!(a?.correct === true || a?.isCorrect === true || a?.correctAnswer === true);
+            rows.push({
+              index: idx,
+              text: clean(a?.text || a?.label || a?.content || ''),
+              correct,
+            });
+          });
+        });
+      }
+    } catch (e) { /* ignore */ }
+
+    
+    const dedup = [];
+    const seen = new Set();
+    rows.forEach(r => {
+      const key = `${r.index}::${r.text}::${r.correct}`;
+      if (!seen.has(key)) { seen.add(key); dedup.push(r); }
+    });
+    return dedup.filter(r => r.correct); // só retorna as corretas
+  }
+
+  // --- Localiza o iframe que contém h5p (ul.h5p-answers) acessível (não cross-origin) ---
+  function findH5PIframe() {
+    const iframes = Array.from(document.querySelectorAll('iframe'));
+    for (const f of iframes) {
+      try {
+        const doc = f.contentDocument;
+        if (!doc) continue;
+        if (doc.querySelector('ul.h5p-answers')) return f;
+      } catch (e) {
+        // cross-origin ou inacessível -> ignora
+      }
+    }
+    return null;
+  }
+
+  // --- Clica na alternativa correta dentro do iframe document ---
+  function clickCorrectAlternativeInFrame(frame) {
+    try {
+      const win = frame ? frame.contentWindow : window;
+      const doc = frame ? frame.contentDocument : document;
+
+      // 1) extrai respostas corretas preferindo contexto do iframe, senão top
+      let corrects = [];
+      if (frame) corrects = extractCorrectAnswersFromWindow(win);
+      if (!corrects.length) corrects = extractCorrectAnswersFromWindow(window);
+      if (!corrects.length) {
+        console.log('⏳ Nenhuma resposta correta extraída do H5P (ainda).');
+        return false;
+      }
+
+      // 2) localiza as <li> dentro do ul.h5p-answers nesse doc
+      const ul = doc.querySelector('ul.h5p-answers');
+      if (!ul) {
+        console.log('❌ ul.h5p-answers não encontrado dentro do iframe/doc.');
+        return false;
+      }
+      const lis = Array.from(ul.querySelectorAll('li'));
+      if (!lis.length) {
+        console.log('❌ Não há <li> em ul.h5p-answers.');
+        return false;
+      }
+
+      // 3) tenta casar por texto (limpo), depois por índice
+      for (const corr of corrects) {
+        const targetText = corr.text;
+        // busca por texto dentro de cada li (limpa ambos)
+        let matched = false;
+        for (const li of lis) {
+          const liText = clean(li.innerText || li.textContent || '');
+          if (!liText) continue;
+          // comparação flexível: contains ou equal
+          if (liText.includes(targetText) || targetText.includes(liText) || liText === targetText) {
+            // clica no input dentro do li quando possível (mais seguro), senão no próprio li
+            const input = li.querySelector('input');
+            if (input) {
+              input.click();
+              console.log('✅ Clicou no input da alternativa (texto):', liText);
+            } else {
+              li.click();
+              console.log('✅ Clicou no li da alternativa (texto):', liText);
+            }
+            matched = true;
+            break;
+          }
+        }
+        if (!matched) {
+          // tenta pelo índice
+          if (typeof corr.index === 'number' && lis[corr.index]) {
+            const li = lis[corr.index];
+            const input = li.querySelector('input');
+            if (input) { input.click(); console.log('✅ Clicou no input da alternativa (por índice):', corr.index); }
+            else { li.click(); console.log('✅ Clicou no li da alternativa (por índice):', corr.index); }
+            matched = true;
+          }
+        }
+        if (matched) return true; // como no Selenium, escolhemos apenas uma alternativa (se for múltipla, pode adaptar)
+      }
+
+      console.log('❌ Não conseguiu casar texto das respostas corretas com as <li>. Lis disponíveis:', lis.map(l => clean(l.innerText)).slice(0,10));
+      return false;
+    } catch (e) {
+      console.error('Erro em clickCorrectAlternativeInFrame:', e);
+      return false;
+    }
+  }
+
+  // --- Clica em verificar (dentro do iframe se possível) ---
+  function clickVerifyInFrame(frame) {
+    try {
+      const doc = frame ? frame.contentDocument : document;
+      if (!doc) return false;
+      const btn = doc.querySelector('button.h5p-question-check-answer.h5p-joubelui-button') || doc.querySelector('button.h5p-question-check-answer');
+      if (btn) { btn.click(); console.log('🔎 Clicou em Verificar (iframe/doc).'); return true; }
+      console.log('❌ Botão Verificar não encontrado no doc do iframe.');
+      return false;
+    } catch (e) {
+      console.error('Erro clickVerifyInFrame:', e);
+      return false;
+    }
+  }
+
+  // --- Clica no botão Avançar / Tentar novamente / Concluir no document principal (como no repo Python) ---
+  function clickAdvanceInTopOrFallback(frame) {
+    try {
+      // 1) tenta XPath igual ao do repo python no documento principal
+      let span = xpathFirst(document, "//button/span[@class='me-2 text-sm font-medium']");
+      if (span) {
+        const btn = span.closest('button');
+        if (btn) { btn.click(); console.log('⏭️ Clicou no botão (top document) ->', span.textContent.trim()); return true; }
+      }
+
+      // 2) tentativa por texto comum (rótulos possíveis)
+      const possibleTexts = ['Avançar', 'Tentar novamente', 'Concluir atividade', 'Concluir'];
+      const spans = Array.from(document.querySelectorAll('button span'));
+      for (const s of spans) {
+        const t = (s.textContent || '').trim();
+        if (possibleTexts.includes(t)) {
+          const b = s.closest('button');
+          if (b) { b.click(); console.log('⏭️ Clicou no botão (top doc por texto) ->', t); return true; }
+        }
+      }
+
+      // 3) fallback: tenta dentro do iframe (algumas vezes o botão aparece "dentro")
+      if (frame) {
+        try {
+          const doc = frame.contentDocument;
+          let span2 = xpathFirst(doc, "//button/span[@class='me-2 text-sm font-medium']");
+          if (span2) {
+            const btn2 = span2.closest('button');
+            if (btn2) { btn2.click(); console.log('⏭️ Clicou no botão (iframe) ->', span2.textContent.trim()); return true; }
+          }
+          const spans2 = Array.from(doc.querySelectorAll('button span'));
+          for (const s2 of spans2) {
+            const t2 = (s2.textContent || '').trim();
+            if (possibleTexts.includes(t2)) {
+              const b2 = s2.closest('button');
+              if (b2) { b2.click(); console.log('⏭️ Clicou no botão (iframe por texto) ->', t2); return true; }
+            }
+          }
+        } catch (e) {
+          // cross-origin or inacessible
+        }
+      }
+
+      console.log('❌ Botão Avançar/Tentar/Concluir não encontrado (top nem iframe).');
+      return false;
+    } catch (e) {
+      console.error('Erro clickAdvanceInTopOrFallback:', e);
+      return false;
+    }
+  }
+
+  // --- Ciclo principal ---
+  function runCycle() {
+    try {
+      // 1) encontra iframe com h5p
+      const frame = findH5PIframe();
+      if (!frame) {
+        console.log('⏳ Ainda não encontrei iframe com ul.h5p-answers. Vou tentar de novo em alguns segundos...');
+        return;
+      }
+
+      // 2) selecionar alternativa correta (dentro do iframe)
+      const ok = clickCorrectAlternativeInFrame(frame);
+      if (!ok) {
+        // nada feito
+        return;
+      }
+
+      // 3) esperar um pouco e clicar verificar (iframe)
+      setTimeout(() => {
+        clickVerifyInFrame(frame);
+
+        // 4) esperar feedback/resultado e então tentar avançar no top doc (o repo faz switch_to.default_content() antes de avançar)
+        setTimeout(() => {
+          clickAdvanceInTopOrFallback(frame);
+        }, 1800);
+
+      }, 900);
+
+    } catch (e) {
+      console.error('Erro no ciclo principal:', e);
+    }
+  }
+
+  console.log('⚡ NetEscola H5P auto-answer (iframe-aware) carregado. Vou checar a cada 4s — veja logs no Eruda/console.');
+  // roda a cada 4s
+  setInterval(runCycle, 4000);
+
+})();
